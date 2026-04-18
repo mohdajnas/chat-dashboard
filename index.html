@@ -637,12 +637,26 @@
             }
         }
 
+        .msg-row > div {
+            display: flex;
+            flex-direction: column;
+            max-width: 75%;
+        }
+
         .msg-row.user {
             justify-content: flex-end;
         }
 
+        .msg-row.user > div {
+            align-items: flex-end;
+        }
+
         .msg-row.agent {
             justify-content: flex-start;
+        }
+
+        .msg-row.agent > div {
+            align-items: flex-start;
         }
 
         .msg-row.system {
@@ -650,7 +664,6 @@
         }
 
         .bubble {
-            max-width: 70%;
             padding: 16px 22px;
             border-radius: 20px;
             font-size: 15px;
