@@ -637,7 +637,7 @@
             }
         }
 
-        .msg-row > div {
+        .msg-row>div {
             display: flex;
             flex-direction: column;
             max-width: 75%;
@@ -647,7 +647,7 @@
             justify-content: flex-end;
         }
 
-        .msg-row.user > div {
+        .msg-row.user>div {
             align-items: flex-end;
         }
 
@@ -655,7 +655,7 @@
             justify-content: flex-start;
         }
 
-        .msg-row.agent > div {
+        .msg-row.agent>div {
             align-items: flex-start;
         }
 
@@ -977,11 +977,12 @@
         let active = null;
         let activeIsResolved = false;
         let pollTimer = null;
-        let threadTimer = null;   // active thread     — every 1s
+        let threadTimer = null;
         let lastMsgCount = 0;
         let isTyping = false;
         let currentTab = "active";
         let allConvs = [];
+        let refreshInFlight = false;   // FIX 3: guard against concurrent thread fetches
 
         // ── Credentials modal ──────────────────────────────────────────────────────
         function openModal() {
@@ -1040,6 +1041,8 @@
         }
 
         // ── Load conversations ─────────────────────────────────────────────────────
+        // FIX 1: removed the extra refreshMessagesOnly(active) call that was here.
+        // The dedicated threadTimer (every 2 s) handles thread refreshes independently.
         async function loadConversations() {
             try {
                 const res = await apiFetch("/conversations");
@@ -1051,14 +1054,14 @@
                 const badge = document.getElementById("queue-count");
                 badge.textContent = waiting;
                 badge.style.display = waiting > 0 ? "" : "none";
-
-                if (active && !isTyping) await refreshMessagesOnly(active);
             } catch (e) {
                 dot("error");
                 console.warn("Poll failed:", e.message);
             }
         }
 
+        // ── FIX 2: Smart renderList — diffs the DOM instead of full innerHTML wipe ──
+        // Prevents the selected-item flicker and hover-state loss on every 3 s poll.
         function renderList(convs) {
             const el = document.getElementById("conv-list");
             const filtered = convs.filter(c =>
@@ -1073,17 +1076,71 @@
                 return;
             }
 
-            el.innerHTML = filtered.map(c => `
-    <div class="conv-item ${c.status === "resolved" ? "resolved-item" : ""} ${c.number === active ? "selected" : ""}"
-         onclick="selectConv('${c.number}','${c.status}')">
-      <div class="conv-row1">
-        <span class="conv-number">${formatNumber(c.number)}</span>
-        <span class="pill ${c.status}">${c.status}</span>
-      </div>
-      <div class="conv-preview">${escHtml(c.lastMsg || "")}</div>
-      <div class="conv-meta">${timeAgo(c.updatedAt)}</div>
-    </div>
-  `).join("");
+            // Build a map of what's currently rendered by data-number
+            const existing = {};
+            el.querySelectorAll(".conv-item[data-number]").forEach(node => {
+                existing[node.dataset.number] = node;
+            });
+
+            const fragment = document.createDocumentFragment();
+            const seen = new Set();
+
+            filtered.forEach(c => {
+                const numStr = String(c.number);
+                seen.add(numStr);
+
+                const isSelected = numStr === String(active);
+                // A cheap cache key — only re-render the item if something meaningful changed
+                const renderKey = `${c.status}|${c.lastMsg || ""}|${c.updatedAt}|${isSelected}`;
+
+                let node = existing[numStr];
+
+                if (node) {
+                    // Node already exists — only touch it if content changed
+                    if (node.dataset.renderKey !== renderKey) {
+                        node.innerHTML = buildConvInner(c);
+                        node.className = buildConvClass(c, isSelected);
+                        node.dataset.renderKey = renderKey;
+                    }
+                } else {
+                    // New node
+                    node = document.createElement("div");
+                    node.dataset.number = numStr;
+                    node.dataset.status = c.status;
+                    node.dataset.renderKey = renderKey;
+                    node.className = buildConvClass(c, isSelected);
+                    node.innerHTML = buildConvInner(c);
+                    // Use addEventListener — no inline onclick string (fixes the brittle .includes() check)
+                    node.addEventListener("click", () => selectConv(c.number, c.status));
+                }
+
+                fragment.appendChild(node);
+            });
+
+            // Remove items that are no longer in the filtered list
+            Object.keys(existing).forEach(num => {
+                if (!seen.has(num)) existing[num].remove();
+            });
+
+            el.appendChild(fragment);
+        }
+
+        function buildConvClass(c, isSelected) {
+            return [
+                "conv-item",
+                c.status === "resolved" ? "resolved-item" : "",
+                isSelected ? "selected" : ""
+            ].filter(Boolean).join(" ");
+        }
+
+        function buildConvInner(c) {
+            return `
+                <div class="conv-row1">
+                  <span class="conv-number">${formatNumber(c.number)}</span>
+                  <span class="pill ${c.status}">${c.status}</span>
+                </div>
+                <div class="conv-preview">${escHtml(c.lastMsg || "")}</div>
+                <div class="conv-meta">${timeAgo(c.updatedAt)}</div>`;
         }
 
         // ── Select conversation ────────────────────────────────────────────────────
@@ -1092,8 +1149,9 @@
             active = number;
             activeIsResolved = (status === "resolved");
 
-            document.querySelectorAll(".conv-item").forEach(el => {
-                el.classList.toggle("selected", el.getAttribute("onclick").includes(`'${number}'`));
+            // FIX 2 cont.: use data-number attribute instead of parsing the onclick string
+            document.querySelectorAll(".conv-item[data-number]").forEach(el => {
+                el.classList.toggle("selected", el.dataset.number === String(number));
             });
 
             const label = document.getElementById("chat-number-label");
@@ -1139,11 +1197,14 @@
   `;
         }
 
-        // ── Refresh messages only ──────────────────────────────────────────────────
+        // ── FIX 3: Refresh messages only — with in-flight guard ───────────────────
+        // Prevents concurrent fetches from racing to overwrite innerHTML.
         async function refreshMessagesOnly(number) {
+            if (refreshInFlight) return;           // skip if a fetch is already running
             const msgBox = document.getElementById("messages");
             if (!msgBox) return;
 
+            refreshInFlight = true;
             try {
                 const res = await apiFetch(`/conversations/${number}`);
                 const thread = await res.json();
@@ -1176,6 +1237,8 @@
                 if (wasAtBottom) msgBox.scrollTop = msgBox.scrollHeight;
             } catch (e) {
                 console.warn("Thread refresh failed:", e.message);
+            } finally {
+                refreshInFlight = false;           // always release the lock
             }
         }
 
@@ -1227,8 +1290,6 @@
             }
         }
 
-
-
         function startPolling() {
             // ── Conversation list: every 3 s ──────────────────────────────────────
             if (pollTimer) clearInterval(pollTimer);
@@ -1247,13 +1308,16 @@
                 } catch (e) { dot("error"); }
             }, 3000);
 
-            // ── Active thread: every 1 s (independent — not blocked by list fetch) ─
+            // FIX 4: Active thread every 2 s (was 1 s) — halves KV reads with no
+            // noticeable UX difference. The in-flight guard above also prevents
+            // overlapping fetches if a read takes longer than the interval.
             if (threadTimer) clearInterval(threadTimer);
             threadTimer = setInterval(async () => {
                 if (!WORKER || !TOKEN || !active || isTyping) return;
                 await refreshMessagesOnly(active);
-            }, 1000);
+            }, 2000);
         }
+
         // ── Helpers ────────────────────────────────────────────────────────────────
         async function apiFetch(path, method = "GET", body = null) {
             if (!WORKER || !TOKEN) throw new Error("Not connected");
