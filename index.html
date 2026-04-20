@@ -978,7 +978,7 @@
         let activeIsResolved = false;
         let pollTimer = null;
         let threadTimer = null;
-        let lastMsgCount = 0;
+        let lastMsgCount = "";
         let isTyping = false;
         let currentTab = "active";
         let allConvs = [];
@@ -1145,7 +1145,7 @@
 
         // ── Select conversation ────────────────────────────────────────────────────
         async function selectConv(number, status) {
-            if (active !== number) lastMsgCount = 0;
+            if (active !== number) lastMsgCount = "";
             active = number;
             activeIsResolved = (status === "resolved");
 
@@ -1197,8 +1197,11 @@
   `;
         }
 
-        // ── FIX 3: Refresh messages only — with in-flight guard ───────────────────
+        // ── Refresh messages only — with in-flight guard ──────────────────────────
         // Prevents concurrent fetches from racing to overwrite innerHTML.
+        // Uses last-message timestamp instead of count to detect changes — this
+        // correctly handles KV eventual consistency: if the replica returns stale
+        // data with the same count but different content, we still re-render.
         async function refreshMessagesOnly(number) {
             if (refreshInFlight) return;           // skip if a fetch is already running
             const msgBox = document.getElementById("messages");
@@ -1209,8 +1212,13 @@
                 const res = await apiFetch(`/conversations/${number}`);
                 const thread = await res.json();
 
-                if (thread.length === lastMsgCount) return;
-                lastMsgCount = thread.length;
+                // Use the last message's timestamp as the change signal, not just count.
+                // This catches cases where KV returns the same count on the first poll
+                // tick due to eventual consistency, but with different/updated content.
+                const lastTs = thread.length > 0 ? thread[thread.length - 1].ts : 0;
+                const changeKey = `${thread.length}:${lastTs}`;
+                if (changeKey === lastMsgCount) return;
+                lastMsgCount = changeKey;
 
                 const countEl = document.getElementById("chat-msg-count");
                 if (countEl) countEl.textContent = `${thread.length} messages`;
@@ -1253,7 +1261,7 @@
             try {
                 await apiFetch("/human-reply", "POST", { number, message: msg });
                 input.value = ""; input.style.height = ""; isTyping = false;
-                lastMsgCount = 0;
+                lastMsgCount = "";
                 await refreshMessagesOnly(number);
                 await loadConversations();
                 toast("Sent ✓");
@@ -1280,7 +1288,7 @@
             try {
                 await apiFetch("/resolve", "POST", { number });
                 activeIsResolved = true;
-                lastMsgCount = 0;
+                lastMsgCount = "";
                 buildChatScaffold(number, true);
                 await refreshMessagesOnly(number);
                 await loadConversations();
@@ -1291,16 +1299,17 @@
         }
 
         function startPolling() {
-            // ── Conversation list: every 3 s ──────────────────────────────────────
             if (pollTimer) clearInterval(pollTimer);
+            if (threadTimer) clearInterval(threadTimer);
+
+            // Conversations list: every 3s — fast enough to catch new escalations promptly
             pollTimer = setInterval(async () => {
-                if (!WORKER || !TOKEN) return;
+                if (!WORKER || !TOKEN || document.hidden) return;  // pause when tab not visible
                 try {
                     const res = await apiFetch("/conversations");
                     allConvs = await res.json();
                     renderList(allConvs);
                     dot("online");
-
                     const waiting = allConvs.filter(c => c.status === "waiting").length;
                     const badge = document.getElementById("queue-count");
                     badge.textContent = waiting;
@@ -1308,21 +1317,29 @@
                 } catch (e) { dot("error"); }
             }, 3000);
 
-            // FIX 4: Active thread every 2 s (was 1 s) — halves KV reads with no
-            // noticeable UX difference. The in-flight guard above also prevents
-            // overlapping fetches if a read takes longer than the interval.
-            if (threadTimer) clearInterval(threadTimer);
+            // Active thread: every 2s — bridges the KV eventual-consistency window
             threadTimer = setInterval(async () => {
-                if (!WORKER || !TOKEN || !active || isTyping) return;
+                if (!WORKER || !TOKEN || !active || isTyping || document.hidden) return;
                 await refreshMessagesOnly(active);
             }, 2000);
+
+            // Resume polling immediately when tab becomes visible again
+            document.addEventListener("visibilitychange", () => {
+                if (!document.hidden && WORKER && TOKEN) loadConversations();
+            }, { once: false });
         }
 
         // ── Helpers ────────────────────────────────────────────────────────────────
         async function apiFetch(path, method = "GET", body = null) {
             if (!WORKER || !TOKEN) throw new Error("Not connected");
-            const opts = { method, headers: { "X-Dashboard-Token": TOKEN, "Content-Type": "application/json" } };
-            if (body) opts.body = JSON.stringify(body);
+            const opts = {
+                method,
+                headers: { "X-Dashboard-Token": TOKEN }
+            };
+            if (body) {
+                opts.headers["Content-Type"] = "application/json";
+                opts.body = JSON.stringify(body);
+            }
             const res = await fetch(WORKER + path, opts);
             if (!res.ok) throw new Error(`HTTP ${res.status}`);
             return res;
